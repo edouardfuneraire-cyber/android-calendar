@@ -22,15 +22,8 @@ import com.infomaniak.calendar.components.days.model.MINUTES_PER_DAY
 import com.infomaniak.calendar.components.days.model.TimedEvent
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.round
 
-/**
- * Where and how big a card is drawn, in pixels relative to the events area.
- *
- * [visibleHeight] is how much of the card is still uncovered before the first card drawn over it
- * begins, so it can trim its content instead of writing underneath its neighbour. It equals
- * [height] when nothing covers the card.
- */
+/** The bounds of a timed event in the day column. Cards never cover each other. */
 @Immutable
 data class EventPlacement(
     val x: Float,
@@ -42,21 +35,9 @@ data class EventPlacement(
 )
 
 /**
- * Arranges concurrent events, following the same rules as the Eventually layout the iOS calendar
- * uses, so a day looks the same on both platforms.
- *
- * Top and height come from the event's hours and are never negotiable. Left and width are: an event
- * takes the widest area it can get.
- *
- * Events whose title areas would collide, meaning their starts are less than
- * [EventLayoutConfig.titleHeight] apart, form a group and share the width side by side. An event
- * starting further down opens a new group and settles into the space still free, split by the left
- * edges of everything already placed. It therefore lands over an earlier event rather than forcing
- * the whole day into narrower columns.
- *
- * An event that no longer fits anywhere collapses to nothing instead of piling up on its neighbours.
- *
- * Placements come back in the order of the receiver.
+ * Partition overlapping events into lanes. Every connected group gets enough equally sized
+ * lanes for its peak concurrency, so simultaneous events are readable side by side.
+ * Allocating lanes using drawn bounds also prevents short cards from covering neighbours.
  */
 internal fun List<TimedEvent>.resolveOverlaps(
     layoutWidth: Float,
@@ -66,215 +47,53 @@ internal fun List<TimedEvent>.resolveOverlaps(
     if (isEmpty()) return emptyList()
 
     val timelineHeight = MINUTES_PER_DAY * pixelsPerMinute
-    val order = indices.sortedWith(compareBy({ this[it].startMinuteOfDay }, { -this[it].durationMinutes }))
+    val minHeight = min(config.minEventHeight, pixelsPerMinute * 24f)
+    val frames = indices.map { index ->
+        val event = this[index]
+        val y = (event.startMinuteOfDay * pixelsPerMinute).coerceIn(0f, timelineHeight)
+        val height = max(minHeight, event.durationMinutes * pixelsPerMinute - config.verticalSpacing)
+            .coerceIn(0f, timelineHeight - y)
+        LaneFrame(index, y, height)
+    }.sortedWith(compareBy<LaneFrame> { it.y }.thenByDescending { it.height })
 
-    val frames = ArrayList<EventFrame>(size)
-    var groupStart = 0
+    val placements = MutableList(size) { EventPlacement(0f, 0f, 0f, 0f, 0f, 0f) }
+    val group = mutableListOf<LaneFrame>()
+    val laneEnds = mutableListOf<Float>()
+    var groupEnd = 0f
 
-    order.forEachIndexed { position, index ->
-        val frame = this[index].toFullWidthFrame(layoutWidth, pixelsPerMinute, timelineHeight, config)
-        if (position != 0 && frame.y - frames[groupStart].y > config.titleHeight) {
-            alignGroup(frames, groupStart, position, layoutWidth, config)
-            groupStart = position
+    fun finishGroup() {
+        if (group.isEmpty()) return
+        val laneCount = laneEnds.size
+        val gap = min(config.horizontalSpacing, layoutWidth / (2f * laneCount))
+        val width = ((layoutWidth - gap * (laneCount - 1)) / laneCount).coerceAtLeast(0f)
+        for (frame in group) {
+            placements[frame.index] = EventPlacement(
+                x = frame.lane * (width + gap),
+                y = frame.y,
+                width = width,
+                height = frame.height,
+                visibleHeight = frame.height,
+                drawOrder = frame.lane.toFloat(),
+            )
         }
-
-        frames.add(frame)
-    }
-    alignGroup(frames, groupStart, frames.size, layoutWidth, config)
-
-    val drawnPlacements = frames.mapIndexed { position, frame -> frame.toPlacement(position.toFloat()) }
-    val visibleHeights = drawnPlacements.visibleHeights()
-
-    val placements = arrayOfNulls<EventPlacement>(size)
-    order.forEachIndexed { position, index ->
-        placements[index] = drawnPlacements[position].copy(visibleHeight = visibleHeights[position])
+        group.clear()
+        laneEnds.clear()
     }
 
-    return runCatching { placements.requireNoNulls().asList() }.onFailure {
-        //TODO[sentry] Add log error when it happens
-    }.getOrNull() ?: placements.filterNotNull()
+    for (frame in frames) {
+        if (group.isNotEmpty() && frame.y >= groupEnd) finishGroup()
+        if (group.isEmpty()) groupEnd = frame.y
+
+        val free = laneEnds.indexOfFirst { it <= frame.y }
+        frame.lane = if (free >= 0) free else laneEnds.size
+        if (free >= 0) laneEnds[free] = frame.end else laneEnds.add(frame.end)
+        group.add(frame)
+        groupEnd = max(groupEnd, frame.end)
+    }
+    finishGroup()
+    return placements
 }
 
-/**
- * For every card, the distance down to the first card drawn over it, or its full height when it
- * stays uncovered. Cards are already in draw order, so only the ones after it can cover it.
- */
-private fun List<EventPlacement>.visibleHeights(): List<Float> = mapIndexed { position, covered ->
-    if (covered.isCollapsed) return@mapIndexed covered.height
-
-    var visibleHeight = covered.height
-    for (upperPosition in position + 1 until size) {
-        val covering = this[upperPosition]
-        if (covering.isCollapsed || !covered.overlaps(covering)) continue
-
-        val uncoveredHeight = covering.y - covered.y
-        if (uncoveredHeight > 0f) visibleHeight = min(visibleHeight, uncoveredHeight)
-    }
-
-    visibleHeight
-}
-
-private val EventPlacement.isCollapsed: Boolean get() = width <= 0f || height <= 0f
-
-private fun EventPlacement.overlaps(other: EventPlacement): Boolean {
-    val sharedWidth = min(x + width, other.x + other.width) - max(x, other.x)
-    val sharedHeight = min(y + height, other.y + other.height) - max(y, other.y)
-
-    return sharedWidth > 1f && sharedHeight > 1f
-}
-
-private fun TimedEvent.toFullWidthFrame(
-    layoutWidth: Float,
-    pixelsPerMinute: Float,
-    timelineHeight: Float,
-    config: EventLayoutConfig,
-): EventFrame {
-    val y = startMinuteOfDay * pixelsPerMinute
-    // The gap to the next event comes out of the height first, so the floor is what is really drawn.
-    val height = ((durationMinutes * pixelsPerMinute).coerceAtMost(timelineHeight - y) - config.verticalSpacing)
-        .coerceAtLeast(config.minEventHeight)
-
-    return EventFrame(x = 0f, y = y, width = layoutWidth, height = height)
-}
-
-/**
- * Spreads one group of events over the horizontal space the already aligned events left free.
- * Events before [from] are considered settled and are never moved.
- */
-private fun alignGroup(frames: List<EventFrame>, from: Int, until: Int, layoutWidth: Float, config: EventLayoutConfig) {
-    if (from >= until) return
-
-    val group = frames.subList(from, until)
-    val containers = buildContainers(frames, from, group.minOf { it.y }, group.maxOf { it.maxY }, layoutWidth, config)
-
-    distributeAmongContainers(group, containers, config.horizontalSpacing).forEach { (containerIndex, groupIndices) ->
-        val container = containers[containerIndex]
-        val spacing = config.horizontalSpacing
-        val n = groupIndices.size
-
-        // Greedy event width simply divides the container's content width by the number of events.
-        val greedyEventWidth = (container.contentWidth - spacing * (n - 1)) / n
-        val eventWidth = greedyEventWidth.coerceAtLeast(config.minEventWidth)
-        val wasResizedToMinWidth = eventWidth > greedyEventWidth
-
-        groupIndices.forEachIndexed { slot, groupIndex ->
-            val offset = (eventWidth + spacing) * slot
-            val frame = group[groupIndex]
-
-            if (wasResizedToMinWidth && offset + eventWidth > container.contentWidth) {
-                frame.collapse()
-            } else {
-                frame.moveTo(container.contentX + offset, eventWidth)
-            }
-        }
-    }
-}
-
-/**
- * Cuts the full width into the slots a group may use, one per gap between the left edges of the
- * events already placed across it. A left edge only counts below its own title.
- */
-private fun buildContainers(
-    frames: List<EventFrame>,
-    alignedCount: Int,
-    groupTop: Float,
-    groupBottom: Float,
-    layoutWidth: Float,
-    config: EventLayoutConfig,
-): List<FrameContainer> {
-    val edges = mutableListOf(0f)
-
-    for (index in 0 until alignedCount) {
-        val placed = frames[index]
-        val bodyTop = placed.y + config.titleHeight
-
-        val crossesGroup = placed.width > 0f && bodyTop < placed.maxY && bodyTop < groupBottom && groupTop < placed.maxY
-        if (crossesGroup && placed.x < layoutWidth) edges.add(placed.x)
-    }
-
-    edges.add(layoutWidth)
-    edges.sort()
-
-    val containers = mutableListOf<FrameContainer>()
-    for (index in 0 until edges.lastIndex) {
-        val width = edges[index + 1] - edges[index]
-        // Add horizontal spacing after every container except the last one that ends exactly on the column end edge (= layoutWidth)
-        val trailingPadding = if (edges[index + 1] < layoutWidth) config.horizontalSpacing else 0f
-        // Skip containers that are too narrow to hold a card. We need to check the actual available size for drawing without
-        // taking into account the needed optional trailing padding nor the required spacing between containers.
-        // The remaining drawing width must at least hold the minimum horizontal padding. This doesn't mean there will be enough
-        // space to display an event but this is checked later on.
-        if (width - trailingPadding + config.horizontalSpacing <= config.horizontalPadding) continue
-
-        val leadingPadding = if (index == 0) 0f else config.horizontalPadding
-        containers.add(FrameContainer(edges[index], width, leadingPadding, trailingPadding))
-    }
-
-    return containers.ifEmpty { listOf(FrameContainer(x = 0f, width = 0f, leadingPadding = 0f, trailingPadding = 0f)) }
-}
-
-/**
- * Every event joins the container where it would get the widest share. A share counts a card
- * and the gap after it, so containers compare the same whether or not they end on the layout's edge.
- */
-private fun distributeAmongContainers(
-    events: List<EventFrame>,
-    containers: List<FrameContainer>,
-    spacing: Float,
-): Map<Int, List<Int>> {
-    val eventIndicesByContainer = mutableMapOf<Int, MutableList<Int>>()
-
-    events.indices.forEach { eventIndex ->
-        var widestShare = 0f
-        var chosenContainer = 0
-
-        containers.forEachIndexed { containerIndex, container ->
-            val containerEventCount = eventIndicesByContainer[containerIndex]?.size ?: 0
-            // Find the potential width for this event if it gets associated to this container.
-            // We need to take into account the spacing between events which is why we subtract it to only get actually drawable width.
-            val share = ((container.contentWidth - spacing * containerEventCount) / (containerEventCount + 1))
-                .roundedToHundredths()
-
-            if (widestShare < share) {
-                widestShare = share
-                chosenContainer = containerIndex
-            }
-        }
-
-        eventIndicesByContainer.getOrPut(chosenContainer) { mutableListOf() }.add(eventIndex)
-    }
-
-    return eventIndicesByContainer
-}
-
-private fun EventFrame.toPlacement(drawOrder: Float): EventPlacement = EventPlacement(
-    x = x,
-    y = y,
-    width = width,
-    height = height,
-    visibleHeight = height,
-    drawOrder = drawOrder,
-)
-
-private fun Float.roundedToHundredths(): Float = round(this * 100f) / 100f
-
-private class EventFrame(var x: Float, var y: Float, var width: Float, var height: Float) {
-    val maxY get() = y + height
-
-    fun moveTo(x: Float, width: Float) {
-        this.x = x
-        this.width = width
-    }
-
-    fun collapse() {
-        x = 0f
-        y = 0f
-        width = 0f
-        height = 0f
-    }
-}
-
-private class FrameContainer(val x: Float, val width: Float, val leadingPadding: Float, val trailingPadding: Float) {
-    val contentX get() = x + leadingPadding
-    val contentWidth get() = width - leadingPadding - trailingPadding
+private data class LaneFrame(val index: Int, val y: Float, val height: Float, var lane: Int = 0) {
+    val end: Float get() = y + height
 }
