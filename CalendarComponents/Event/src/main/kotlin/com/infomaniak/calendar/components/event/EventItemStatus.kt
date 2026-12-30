@@ -32,8 +32,12 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -43,18 +47,29 @@ import com.infomaniak.calendar.components.foundation.models.EventSummaryUi
 import com.infomaniak.calendar.components.foundation.models.ParticipationStatus
 import com.infomaniak.calendar.components.foundation.preview.LocalEventColorsUiFactory
 import com.infomaniak.core.ui.compose.theme.LocalIsThemeDarkMode
+import kotlinx.coroutines.delay
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 
+@Composable
 fun EventSummaryUi.Normal.toEventItemStatus(): EventItemStatus {
-    if (status == EventStatus.Cancelled) return EventItemStatus.Declined(colors)
-    val participationStatus = myStatus ?: return EventItemStatus.Default(colors)
+    val eventEnd = end
+    val isPast by produceState(initialValue = eventEnd <= Clock.System.now(), key1 = eventEnd) {
+        value = eventEnd <= Clock.System.now()
+        while (!value) {
+            delay((eventEnd - Clock.System.now()).inWholeMilliseconds.coerceAtLeast(1L))
+            value = eventEnd <= Clock.System.now()
+        }
+    }
+
+    if (status == EventStatus.Cancelled) return EventItemStatus.Declined(colors, isPast)
+    val participationStatus = myStatus ?: return EventItemStatus.Default(colors, isPast)
 
     return when (participationStatus) {
-        ParticipationStatus.Accepted -> EventItemStatus.Default(colors)
-        ParticipationStatus.Declined -> EventItemStatus.Declined(colors)
-        ParticipationStatus.Tentative -> EventItemStatus.Maybe(colors)
-        ParticipationStatus.NeedsAction -> EventItemStatus.Pending(colors)
+        ParticipationStatus.Accepted -> EventItemStatus.Default(colors, isPast)
+        ParticipationStatus.Declined -> EventItemStatus.Declined(colors, isPast)
+        ParticipationStatus.Tentative -> EventItemStatus.Maybe(colors, isPast)
+        ParticipationStatus.NeedsAction -> EventItemStatus.Pending(colors, isPast)
     }
 }
 
@@ -67,40 +82,43 @@ sealed class EventItemStatus(
 ) {
     abstract val eventColors: EventColorsUi
 
-    data class Default(override val eventColors: EventColorsUi) : EventItemStatus(
-        cardColors = { containerColors(eventColors) },
+    data class Default(override val eventColors: EventColorsUi, val isPast: Boolean = false) : EventItemStatus(
+        cardColors = { containerColors(eventColors, isPast) },
     )
 
-    data class Maybe(override val eventColors: EventColorsUi) : EventItemStatus(
-        cardColors = { containerColors(eventColors) },
+    data class Maybe(override val eventColors: EventColorsUi, val isPast: Boolean = false) : EventItemStatus(
+        cardColors = { containerColors(eventColors, isPast) },
         stripesColor = { eventColors.containerColor },
     )
 
-    data class Declined(override val eventColors: EventColorsUi) : EventItemStatus(
-        cardColors = { containerColors(eventColors) },
+    data class Declined(override val eventColors: EventColorsUi, val isPast: Boolean = false) : EventItemStatus(
+        cardColors = { containerColors(eventColors, isPast) },
         textDecoration = TextDecoration.LineThrough,
     )
 
-    data class Pending(override val eventColors: EventColorsUi) : EventItemStatus(
-        cardColors = { containerVariantColors(eventColors) },
+    data class Pending(override val eventColors: EventColorsUi, val isPast: Boolean = false) : EventItemStatus(
+        cardColors = { containerVariantColors(eventColors, isPast) },
         cardBorder = { BorderStroke(1.dp, eventColors.sourceColor) },
     )
 
     companion object {
         @Composable
-        private fun containerColors(eventColors: EventColorsUi): CardColors {
-            return CardDefaults.cardColors(
-                containerColor = eventColors.containerColor,
-                contentColor = eventColors.onContainerColor,
-            )
+        private fun containerColors(eventColors: EventColorsUi, isPast: Boolean): CardColors {
+            val background = eventColors.sourceColor.copy(alpha = if (isPast) 0.45f else 1f)
+            val displayed = background.compositeOver(MaterialTheme.colorScheme.surface)
+            val foreground = if (displayed.luminance() > 0.179f) Color.Black else Color.White
+            return CardDefaults.cardColors(containerColor = background, contentColor = foreground)
         }
 
         @Composable
-        private fun containerVariantColors(eventColors: EventColorsUi): CardColors {
-            return CardDefaults.cardColors(
-                containerColor = eventColors.containerVariantColor,
-                contentColor = eventColors.onContainerVariantColor,
-            )
+        private fun containerVariantColors(eventColors: EventColorsUi, isPast: Boolean): CardColors {
+            // Keep unanswered invitations distinct from accepted events.
+            val surface = MaterialTheme.colorScheme.surface
+            val variant = eventColors.containerVariantColor.compositeOver(surface)
+            val background = variant.copy(alpha = if (isPast) 0.45f else 1f)
+            val displayed = background.compositeOver(surface)
+            val foreground = if (displayed.luminance() > 0.179f) Color.Black else Color.White
+            return CardDefaults.cardColors(containerColor = background, contentColor = foreground)
         }
     }
 }
