@@ -21,13 +21,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Set up Android command-line tools
-        uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: false
       - name: Install required Android SDK
         run: |
-          sdkmanager --install 'platforms;android-37.2' --channel=3
+          /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --install 'platforms;android-37.2' --channel=3
       - name: Build F-Droid debug APK
         run: |
           chmod +x gradlew
