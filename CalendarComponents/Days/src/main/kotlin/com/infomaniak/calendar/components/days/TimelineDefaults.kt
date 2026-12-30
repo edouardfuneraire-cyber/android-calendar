@@ -26,7 +26,7 @@ import kotlin.time.Duration.Companion.minutes
 
 object TimelineDefaults {
     val HourHeight: Dp = 64.dp
-    val MinHourHeight: Dp = 64.dp
+    val MinHourHeight: Dp = 20.dp
     val MaxHourHeight: Dp = 200.dp
     val HourGutterWidth: Dp = 64.dp
 
